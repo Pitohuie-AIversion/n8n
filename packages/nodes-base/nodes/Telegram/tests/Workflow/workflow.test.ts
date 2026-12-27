@@ -1,7 +1,5 @@
+import { NodeTestHarness } from '@nodes-testing/node-test-harness';
 import nock from 'nock';
-
-import { FAKE_CREDENTIALS_DATA } from '@test/nodes/FakeCredentialsMap';
-import { getWorkflowFilenames, testWorkflows } from '@test/nodes/Helpers';
 
 import {
 	getChatResponse,
@@ -15,15 +13,23 @@ import {
 	sendAnimationMessageResponse,
 	sendAudioResponse,
 	getMemberResponse,
+	sendMessageWithBinaryDataAndReplyMarkupResponse,
 } from './apiResponses';
 
 describe('Telegram', () => {
+	const credentials = {
+		telegramApi: {
+			accessToken: 'testToken',
+			baseUrl: 'https://api.telegram.org',
+		},
+	};
+
 	describe('Run Telegram workflow', () => {
 		beforeAll(() => {
-			const { baseUrl } = FAKE_CREDENTIALS_DATA.telegramApi;
-			const mock = nock(baseUrl);
+			const mock = nock(credentials.telegramApi.baseUrl);
 
 			mock.post('/bottestToken/getChat').reply(200, getChatResponse);
+			mock.post('/bottestToken/getChat').reply(404, { error: 'Chat not found' });
 			mock.post('/bottestToken/sendMessage').reply(200, sendMessageResponse);
 			mock.post('/bottestToken/sendMediaGroup').reply(200, sendMediaGroupResponse);
 			mock.post('/bottestToken/sendLocation').reply(200, sendLocationMessageResponse);
@@ -42,7 +48,54 @@ describe('Telegram', () => {
 			mock.post('/bottestToken/getChatMember').reply(200, getMemberResponse);
 		});
 
-		const workflows = getWorkflowFilenames(__dirname);
-		testWorkflows(workflows);
+		new NodeTestHarness().setupTests({ credentials, workflowFiles: ['workflow.json'] });
+	});
+
+	describe('Binary Data and Reply Markup', () => {
+		beforeAll(() => {
+			const mock = nock(credentials.telegramApi.baseUrl);
+			mock
+				.post('/bottestToken/sendDocument')
+				.reply(200, sendMessageWithBinaryDataAndReplyMarkupResponse);
+		});
+
+		new NodeTestHarness().setupTests({ credentials, workflowFiles: ['binaryData.workflow.json'] });
+	});
+
+	describe('File requests', () => {
+		const fileCredentials = {
+			telegramApi: {
+				accessToken: '123456789:AAH-fake_Token-abc',
+				baseUrl: 'https://api.telegram.org',
+			},
+		};
+		const getFileResponse = {
+			ok: true,
+			result: {
+				file_id: 'BQACAgIAAxkBAAIBG2Zf-file_id',
+				file_unique_id: 'AgADuQQAAkW1',
+				file_size: 9,
+				file_path: 'documents/file_1.pdf',
+			},
+		};
+
+		beforeAll(() => {
+			const mock = nock(fileCredentials.telegramApi.baseUrl);
+			mock
+				.post('/bot123456789:AAH-fake_Token-abc/getFile', {
+					file_id: 'BQACAgIAAxkBAAIBG2Zf-file_id',
+				})
+				.times(2)
+				.reply(200, getFileResponse);
+			mock
+				.get('/file/bot123456789:AAH-fake_Token-abc/documents/file_1.pdf')
+				.reply(200, 'test-file');
+		});
+
+		new NodeTestHarness().setupTests({
+			credentials: fileCredentials,
+			workflowFiles: ['file.workflow.json'],
+			customAssertions: () => expect(nock.isDone()).toBe(true),
+		});
 	});
 });

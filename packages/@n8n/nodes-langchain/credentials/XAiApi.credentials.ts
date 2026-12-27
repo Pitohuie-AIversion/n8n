@@ -8,9 +8,9 @@ import type {
 export class XAiApi implements ICredentialType {
 	name = 'xAiApi';
 
-	displayName = 'xAi';
+	displayName = 'xAI';
 
-	documentationUrl = 'xAi';
+	documentationUrl = 'xai';
 
 	properties: INodeProperties[] = [
 		{

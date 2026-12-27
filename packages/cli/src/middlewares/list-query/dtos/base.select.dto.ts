@@ -1,6 +1,6 @@
-import { jsonParse, UnexpectedError } from 'n8n-workflow';
-
-import { isStringArray } from '@/utils';
+import { isStringArray } from '@n8n/db';
+import { jsonParse } from 'n8n-workflow';
+import { UnexpectedError } from '@n8n/errors';
 
 export class BaseSelect {
 	static selectableFields: Set<string>;

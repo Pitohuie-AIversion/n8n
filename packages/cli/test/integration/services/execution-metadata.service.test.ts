@@ -1,19 +1,16 @@
+import { createWorkflow, testDb } from '@n8n/backend-test-utils';
+import { ExecutionMetadata } from '@n8n/db';
 import { Container } from '@n8n/di';
+import { DataSource } from '@n8n/typeorm';
 
-import { ExecutionMetadataRepository } from '@/databases/repositories/execution-metadata.repository';
 import { ExecutionMetadataService } from '@/services/execution-metadata.service';
 import { createExecution } from '@test-integration/db/executions';
-import { createWorkflow } from '@test-integration/db/workflows';
 
-import * as testDb from '../shared/test-db';
-
-let executionMetadataRepository: ExecutionMetadataRepository;
 let executionMetadataService: ExecutionMetadataService;
 
 beforeAll(async () => {
 	await testDb.init();
 
-	executionMetadataRepository = Container.get(ExecutionMetadataRepository);
 	executionMetadataService = Container.get(ExecutionMetadataService);
 });
 
@@ -46,9 +43,11 @@ describe('ProjectService', () => {
 			//
 			// ASSERT
 			//
-			const rows = await executionMetadataRepository.find({
-				where: { executionId: execution.id, key },
-			});
+			const rows = await Container.get(DataSource)
+				.getRepository(ExecutionMetadata)
+				.find({
+					where: { executionId: execution.id, key },
+				});
 
 			expect(rows).toHaveLength(1);
 			expect(rows[0]).toHaveProperty('value', value2);

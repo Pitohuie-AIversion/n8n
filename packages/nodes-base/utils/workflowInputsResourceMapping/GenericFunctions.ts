@@ -1,6 +1,5 @@
-import { json as generateSchemaFromExample, type SchemaObject } from 'generate-schema';
 import type { JSONSchema7 } from 'json-schema';
-import _ from 'lodash';
+import pickBy from 'lodash/pickBy';
 import type {
 	FieldValueOption,
 	FieldType,
@@ -13,7 +12,11 @@ import type {
 	IExecuteFunctions,
 	ISupplyDataFunctions,
 } from 'n8n-workflow';
-import { jsonParse, NodeOperationError, EXECUTE_WORKFLOW_TRIGGER_NODE_TYPE } from 'n8n-workflow';
+import {
+	generateSchemaFromExample,
+	NodeOperationError,
+	EXECUTE_WORKFLOW_TRIGGER_NODE_TYPE,
+} from 'n8n-workflow';
 
 import {
 	JSON_EXAMPLE,
@@ -27,6 +30,18 @@ import {
 const SUPPORTED_TYPES = TYPE_OPTIONS.map((x) => x.value);
 
 function parseJsonSchema(schema: JSONSchema7): FieldValueOption[] | string {
+	if (schema.type !== 'object') {
+		if (schema.type === undefined) {
+			return 'Invalid JSON schema. Missing key `type` in schema';
+		}
+
+		if (Array.isArray(schema.type)) {
+			return `Invalid JSON schema type. Only object type is supported, but got an array of types: ${schema.type.join(', ')}`;
+		}
+
+		return `Invalid JSON schema type. Only object type is supported, but got ${schema.type}`;
+	}
+
 	if (!schema?.properties) {
 		return 'Invalid JSON schema. Missing key `properties` in schema';
 	}
@@ -61,9 +76,8 @@ function parseJsonSchema(schema: JSONSchema7): FieldValueOption[] | string {
 
 function parseJsonExample(context: IWorkflowNodeContext): JSONSchema7 {
 	const jsonString = context.getNodeParameter(JSON_EXAMPLE, 0, '') as string;
-	const json = jsonParse<SchemaObject>(jsonString);
 
-	return generateSchemaFromExample(json) as JSONSchema7;
+	return generateSchemaFromExample(jsonString);
 }
 
 export function getFieldEntries(context: IWorkflowNodeContext): {
@@ -96,7 +110,12 @@ export function getFieldEntries(context: IWorkflowNodeContext): {
 	if (Array.isArray(result)) {
 		const dataMode = String(inputSource);
 		const workflow = context.getWorkflow();
-		return { fields: result, dataMode, subworkflowInfo: { id: workflow.id } };
+		const node = context.getNode();
+		return {
+			fields: result,
+			dataMode,
+			subworkflowInfo: { workflowId: workflow.id, triggerId: node.id },
+		};
 	}
 	throw new NodeOperationError(context.getNode(), result);
 }
@@ -137,10 +156,11 @@ export function getCurrentWorkflowInputData(this: IExecuteFunctions | ISupplyDat
 	} else {
 		const removedKeys = new Set(schema.filter((x) => x.removed).map((x) => x.displayName));
 
-		const filteredInputData: INodeExecutionData[] = inputData.map((item, index) => ({
+		const filteredInputData: INodeExecutionData[] = inputData.map(({ json, binary }, index) => ({
 			index,
 			pairedItem: { item: index },
-			json: _.pickBy(item.json, (_v, key) => !removedKeys.has(key)),
+			json: pickBy(json, (_v, key) => !removedKeys.has(key)),
+			binary,
 		}));
 
 		return filteredInputData;
@@ -150,10 +170,12 @@ export function getCurrentWorkflowInputData(this: IExecuteFunctions | ISupplyDat
 export async function loadWorkflowInputMappings(
 	this: ILocalLoadOptionsFunctions,
 ): Promise<WorkflowInputsData> {
+	// Use the draft subworkflow so the parent editor reflects unsaved/unpublished
+	// trigger input changes (manual runs already resolve against draft).
 	const nodeLoadContext = await this.getWorkflowNodeContext(EXECUTE_WORKFLOW_TRIGGER_NODE_TYPE);
 	let fields: ResourceMapperField[] = [];
 	let dataMode: string = PASSTHROUGH;
-	let subworkflowInfo: { id?: string } | undefined;
+	let subworkflowInfo: { workflowId?: string; triggerId?: string } | undefined;
 
 	if (nodeLoadContext) {
 		const fieldValues = getFieldEntries(nodeLoadContext);

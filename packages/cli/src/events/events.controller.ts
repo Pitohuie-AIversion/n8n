@@ -1,7 +1,6 @@
-import { Get, RestController } from '@/decorators';
-import { AuthenticatedRequest } from '@/requests';
-
-import { EventService } from './event.service';
+import { EventService } from '@n8n/backend-services';
+import { AuthenticatedRequest } from '@n8n/db';
+import { Get, RestController } from '@n8n/decorators';
 
 /** This controller holds endpoints that the frontend uses to trigger telemetry events */
 @RestController('/events')

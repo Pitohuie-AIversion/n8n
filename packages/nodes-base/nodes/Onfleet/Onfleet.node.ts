@@ -9,6 +9,7 @@ import {
 	type INodeTypeDescription,
 	type IRequestOptions,
 	NodeConnectionTypes,
+	NodeOperationError,
 } from 'n8n-workflow';
 
 import { adminFields, adminOperations } from './descriptions/AdministratorDescription';
@@ -28,7 +29,8 @@ export class Onfleet implements INodeType {
 		name: 'onfleet',
 		icon: 'file:Onfleet.svg',
 		group: ['input'],
-		version: 1,
+		version: [1, 1.1],
+		defaultVersion: 1.1,
 		subtitle: '={{$parameter["operation"] + ": " + $parameter["resource"]}}',
 		description: 'Consume Onfleet API',
 		defaults: {
@@ -164,7 +166,7 @@ export class Onfleet implements INodeType {
 		const operation = this.getNodeParameter('operation', 0);
 		const items = this.getInputData();
 
-		// eslint-disable-next-line @typescript-eslint/ban-types
+		// eslint-disable-next-line @typescript-eslint/no-restricted-types
 		const operations: { [key: string]: Function } = {
 			task: OnfleetMethods.executeTaskOperations,
 			destination: OnfleetMethods.executeDestinationOperations,
@@ -177,6 +179,10 @@ export class Onfleet implements INodeType {
 			container: OnfleetMethods.executeContainerOperations,
 			team: OnfleetMethods.executeTeamOperations,
 		};
+
+		if (typeof resource !== 'string' || !Object.hasOwn(operations, resource)) {
+			throw new NodeOperationError(this.getNode(), `The resource "${resource}" is not supported`);
+		}
 
 		const responseData = await operations[resource].call(this, `${resource}s`, operation, items);
 

@@ -7,7 +7,7 @@ import type {
 	INodeType,
 	INodeTypeDescription,
 } from 'n8n-workflow';
-import { NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
+import { NodeConnectionTypes, NodeOperationError, requestPath } from 'n8n-workflow';
 
 import { contactFields, contactOperations } from './ContactDescription';
 import type { ICreateContactBody } from './ContactInterface';
@@ -18,25 +18,21 @@ import {
 	// validateJSON,
 } from './GenericFunctions';
 
-const Statuses = {
+const Status = {
 	Open: 2,
 	Pending: 3,
 	Resolved: 4,
 	Closed: 5,
 } as const;
 
-type Status = (typeof Statuses)[keyof typeof Statuses];
-
-const Priorities = {
+const Priority = {
 	Low: 1,
 	Medium: 2,
 	High: 3,
 	Urgent: 4,
 } as const;
 
-type Priority = (typeof Priorities)[keyof typeof Priorities];
-
-const Sources = {
+const Source = {
 	Email: 1,
 	Portal: 2,
 	Phone: 3,
@@ -46,7 +42,13 @@ const Sources = {
 	OutboundEmail: 10,
 } as const;
 
-type Source = (typeof Sources)[keyof typeof Sources];
+type StatusKey = keyof typeof Status;
+type PriorityKey = keyof typeof Priority;
+type SourceKey = keyof typeof Source;
+
+type StatusValue = (typeof Status)[keyof typeof Status];
+type PriorityValue = (typeof Priority)[keyof typeof Priority];
+type SourceValue = (typeof Source)[keyof typeof Source];
 
 interface ICreateTicketBody {
 	name?: string;
@@ -58,8 +60,8 @@ interface ICreateTicketBody {
 	unique_external_id?: string;
 	subject?: string | null;
 	type?: string;
-	status?: Status;
-	priority?: Priority;
+	status?: StatusValue;
+	priority?: PriorityValue;
 	description?: string;
 	responder_id?: number;
 	cc_emails?: [string];
@@ -69,7 +71,7 @@ interface ICreateTicketBody {
 	fr_due_by?: string;
 	group_id?: number;
 	product_id?: number;
-	source?: Source;
+	source?: SourceValue;
 	tags?: [string];
 	company_id?: number;
 }
@@ -94,9 +96,26 @@ export class Freshdesk implements INodeType {
 			{
 				name: 'freshdeskApi',
 				required: true,
+				displayOptions: { show: { authentication: ['apiKey'] } },
+			},
+			{
+				name: 'freshdeskOAuth2Api',
+				required: true,
+				displayOptions: { show: { authentication: ['oAuth2'] } },
 			},
 		],
 		properties: [
+			{
+				displayName: 'Authentication',
+				name: 'authentication',
+				type: 'options',
+				options: [
+					{ name: 'API Key', value: 'apiKey' },
+					{ name: 'OAuth2', value: 'oAuth2' },
+				],
+				// Existing workflows have no value saved for this parameter, so they keep using the API key
+				default: 'apiKey',
+			},
 			{
 				displayName: 'Resource',
 				name: 'resource',
@@ -1028,7 +1047,7 @@ export class Freshdesk implements INodeType {
 			// select them easily
 			async getAgents(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
 				const returnData: INodePropertyOptions[] = [];
-				const agents = await freshdeskApiRequest.call(this, 'GET', '/agents');
+				const agents = await freshdeskApiRequest.call(this, 'GET', requestPath`/agents`);
 				for (const agent of agents) {
 					const agentName = agent.contact.name;
 					const agentId = agent.id;
@@ -1045,7 +1064,7 @@ export class Freshdesk implements INodeType {
 			// select them easily
 			async getGroups(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
 				const returnData: INodePropertyOptions[] = [];
-				const groups = await freshdeskApiRequest.call(this, 'GET', '/groups');
+				const groups = await freshdeskApiRequest.call(this, 'GET', requestPath`/groups`);
 				for (const group of groups) {
 					const groupName = group.name;
 					const groupId = group.id;
@@ -1062,7 +1081,7 @@ export class Freshdesk implements INodeType {
 			// select them easily
 			async getProducts(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
 				const returnData: INodePropertyOptions[] = [];
-				const products = await freshdeskApiRequest.call(this, 'GET', '/products');
+				const products = await freshdeskApiRequest.call(this, 'GET', requestPath`/products`);
 				for (const product of products) {
 					const productName = product.name;
 					const productId = product.id;
@@ -1079,7 +1098,7 @@ export class Freshdesk implements INodeType {
 			// select them easily
 			async getCompanies(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
 				const returnData: INodePropertyOptions[] = [];
-				const companies = await freshdeskApiRequest.call(this, 'GET', '/companies');
+				const companies = await freshdeskApiRequest.call(this, 'GET', requestPath`/companies`);
 				for (const company of companies) {
 					const companyName = company.name;
 					const companyId = company.id;
@@ -1114,12 +1133,9 @@ export class Freshdesk implements INodeType {
 						const options = this.getNodeParameter('options', i);
 						//const jsonActive = this.getNodeParameter('jsonParameters') as boolean;
 						const body: ICreateTicketBody = {
-							// @ts-ignore
-							status: Status[capitalize(status)],
-							// @ts-ignore
-							priority: Priority[capitalize(priority)],
-							// @ts-ignore
-							source: Source[capitalize(source)],
+							status: Status[capitalize(status) as StatusKey],
+							priority: Priority[capitalize(priority) as PriorityKey],
+							source: Source[capitalize(source) as SourceKey],
 						};
 
 						if (requester === 'requesterId') {
@@ -1199,7 +1215,12 @@ export class Freshdesk implements INodeType {
 						if (options.ccEmails) {
 							body.cc_emails = (options.ccEmails as string).split(',') as [string];
 						}
-						responseData = await freshdeskApiRequest.call(this, 'POST', '/tickets', body);
+						responseData = await freshdeskApiRequest.call(
+							this,
+							'POST',
+							requestPath`/tickets`,
+							body,
+						);
 					}
 					//https://developers.freshdesk.com/api/#update_ticket
 					if (operation === 'update') {
@@ -1276,14 +1297,18 @@ export class Freshdesk implements INodeType {
 						responseData = await freshdeskApiRequest.call(
 							this,
 							'PUT',
-							`/tickets/${ticketId}`,
+							requestPath`/tickets/${ticketId}`,
 							body,
 						);
 					}
 					//https://developers.freshdesk.com/api/#view_a_ticket
 					if (operation === 'get') {
 						const ticketId = this.getNodeParameter('ticketId', i) as string;
-						responseData = await freshdeskApiRequest.call(this, 'GET', `/tickets/${ticketId}`);
+						responseData = await freshdeskApiRequest.call(
+							this,
+							'GET',
+							requestPath`/tickets/${ticketId}`,
+						);
 					}
 					//https://developers.freshdesk.com/api/#list_all_tickets
 					if (operation === 'getAll') {
@@ -1316,19 +1341,29 @@ export class Freshdesk implements INodeType {
 							responseData = await freshdeskApiRequestAllItems.call(
 								this,
 								'GET',
-								'/tickets',
+								requestPath`/tickets`,
 								{},
 								qs,
 							);
 						} else {
 							qs.per_page = this.getNodeParameter('limit', i);
-							responseData = await freshdeskApiRequest.call(this, 'GET', '/tickets', {}, qs);
+							responseData = await freshdeskApiRequest.call(
+								this,
+								'GET',
+								requestPath`/tickets`,
+								{},
+								qs,
+							);
 						}
 					}
 					//https://developers.freshdesk.com/api/#delete_a_ticket
 					if (operation === 'delete') {
 						const ticketId = this.getNodeParameter('ticketId', i) as string;
-						responseData = await freshdeskApiRequest.call(this, 'DELETE', `/tickets/${ticketId}`);
+						responseData = await freshdeskApiRequest.call(
+							this,
+							'DELETE',
+							requestPath`/tickets/${ticketId}`,
+						);
 					}
 				} else if (resource === 'contact') {
 					//https://developers.freshdesk.com/api/#create_contact
@@ -1353,14 +1388,19 @@ export class Freshdesk implements INodeType {
 						if (email) {
 							body.email = email;
 						}
-						responseData = await freshdeskApiRequest.call(this, 'POST', '/contacts', body);
+						responseData = await freshdeskApiRequest.call(
+							this,
+							'POST',
+							requestPath`/contacts`,
+							body,
+						);
 						//https://developers.freshdesk.com/api/#delete_contact
 					} else if (operation === 'delete') {
 						const contactId = this.getNodeParameter('contactId', i) as string;
 						responseData = await freshdeskApiRequest.call(
 							this,
 							'DELETE',
-							`/contacts/${contactId}`,
+							requestPath`/contacts/${contactId}`,
 							{},
 						);
 					} else if (operation === 'get') {
@@ -1368,13 +1408,19 @@ export class Freshdesk implements INodeType {
 						responseData = await freshdeskApiRequest.call(
 							this,
 							'GET',
-							`/contacts/${contactId}`,
+							requestPath`/contacts/${contactId}`,
 							{},
 						);
 						//https://developers.freshdesk.com/api/#list_all_contacts
 					} else if (operation === 'getAll') {
 						const filters = this.getNodeParameter('filters', i, {});
-						responseData = await freshdeskApiRequest.call(this, 'GET', '/contacts', {}, filters);
+						responseData = await freshdeskApiRequest.call(
+							this,
+							'GET',
+							requestPath`/contacts`,
+							{},
+							filters,
+						);
 						//https://developers.freshdesk.com/api/#update_contact
 					} else if (operation === 'update') {
 						const contactId = this.getNodeParameter('contactId', i) as string;
@@ -1395,7 +1441,7 @@ export class Freshdesk implements INodeType {
 						responseData = await freshdeskApiRequest.call(
 							this,
 							'PUT',
-							`/contacts/${contactId}`,
+							requestPath`/contacts/${contactId}`,
 							body,
 						);
 					}

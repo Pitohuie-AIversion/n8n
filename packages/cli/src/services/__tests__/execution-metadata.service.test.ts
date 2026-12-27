@@ -1,8 +1,8 @@
+import { mockInstance } from '@n8n/backend-test-utils';
+import { ExecutionMetadataRepository } from '@n8n/db';
 import { Container } from '@n8n/di';
 
-import { ExecutionMetadataRepository } from '@/databases/repositories/execution-metadata.repository';
 import { ExecutionMetadataService } from '@/services/execution-metadata.service';
-import { mockInstance } from '@test/mocking';
 
 describe('ExecutionMetadataService', () => {
 	const repository = mockInstance(ExecutionMetadataRepository);
@@ -16,8 +16,8 @@ describe('ExecutionMetadataService', () => {
 
 		await Container.get(ExecutionMetadataService).save(executionId, toSave);
 
-		expect(repository.upsert).toHaveBeenCalledTimes(1);
-		expect(repository.upsert.mock.calls[0]).toEqual([
+		expect(repository.upsertMetadata).toHaveBeenCalledTimes(1);
+		expect(repository.upsertMetadata.mock.calls[0]).toEqual([
 			[
 				{
 					executionId,
@@ -30,12 +30,7 @@ describe('ExecutionMetadataService', () => {
 					value: 'value2',
 				},
 			],
-			{
-				conflictPaths: {
-					executionId: true,
-					key: true,
-				},
-			},
+			{},
 		]);
 	});
 });

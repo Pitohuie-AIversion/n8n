@@ -1,26 +1,28 @@
-/* eslint-disable @typescript-eslint/no-loop-func */
+import type { User } from '@n8n/db';
+import { WorkflowRepository } from '@n8n/db';
+import { Command } from '@n8n/decorators';
 import { Container } from '@n8n/di';
-import { Flags } from '@oclif/core';
+import { getErrorMessage } from '@n8n/utils/errors/get-error-message';
 import fs from 'fs';
 import { diff } from 'json-diff';
 import pick from 'lodash/pick';
 import type { IRun, ITaskData, IWorkflowBase, IWorkflowExecutionDataProcess } from 'n8n-workflow';
-import { jsonParse, UnexpectedError } from 'n8n-workflow';
+import { jsonParse } from 'n8n-workflow';
+import { UnexpectedError } from '@n8n/errors';
 import os from 'os';
 import { sep } from 'path';
+import { z } from 'zod/v3';
 
 import { ActiveExecutions } from '@/active-executions';
-import type { User } from '@/databases/entities/user';
-import { WorkflowRepository } from '@/databases/repositories/workflow.repository';
+import { isPolicyError, logPolicyCheckFailure } from '@/policy/policy-error';
+import { isPolicyRefusal } from '@/policy/policy-violation.error';
 import { OwnershipService } from '@/services/ownership.service';
 import { findCliWorkflowStart } from '@/utils';
 import { WorkflowRunner } from '@/workflow-runner';
 
 import { BaseCommand } from './base-command';
-import config from '../config';
 import type {
 	IExecutionResult,
-	INodeSpecialCase,
 	INodeSpecialCases,
 	IResult,
 	IWorkflowExecutionProgress,
@@ -28,9 +30,130 @@ import type {
 
 const re = /\d+/;
 
-export class ExecuteBatch extends BaseCommand {
-	static description = '\nExecutes multiple workflows once';
+interface BatchExecutionOutcome {
+	execution: IExecutionResult;
+	retryable: boolean;
+}
 
+function summarizeExecutions(executions: IExecutionResult[], totalWorkflows: number): IResult {
+	const errors: IResult['summary']['errors'] = [];
+	const warnings: IResult['summary']['warnings'] = [];
+	const coveredNodes: IResult['coveredNodes'] = {};
+	let successfulExecutions = 0;
+
+	for (const execution of executions) {
+		const { workflowId, executionStatus, error } = execution;
+		if (executionStatus === 'success') {
+			successfulExecutions++;
+			for (const [nodeType, count] of Object.entries(execution.coveredNodes)) {
+				coveredNodes[nodeType] = (coveredNodes[nodeType] ?? 0) + count;
+			}
+		} else if (executionStatus === 'warning') {
+			warnings.push({ workflowId, error: error! });
+		} else if (executionStatus === 'error') {
+			errors.push({ workflowId, error: error! });
+		} else {
+			throw new UnexpectedError('Wrong execution status - cannot proceed');
+		}
+	}
+
+	return {
+		totalWorkflows,
+		slackMessage: '',
+		summary: {
+			failedExecutions: errors.length,
+			warningExecutions: warnings.length,
+			successfulExecutions,
+			errors,
+			warnings,
+		},
+		coveredNodes,
+		executions,
+	};
+}
+
+interface ISkipList {
+	workflowId: string;
+	status: string;
+	skipReason: string;
+	ticketReference: string;
+}
+
+const flagsSchema = z.object({
+	debug: z
+		.boolean()
+		.describe('Toggles on displaying all errors and debug messages.')
+		.default(false),
+	ids: z
+		.string()
+		.describe(
+			'Specifies workflow IDs to get executed, separated by a comma or a file containing the ids',
+		)
+		.optional(),
+	concurrency: z
+		.number()
+		.int()
+		.default(1)
+		.describe('How many workflows can run in parallel. Defaults to 1 which means no concurrency.'),
+	output: z
+		.string()
+		.describe(
+			'Enable execution saving, You must inform an existing folder to save execution via this param',
+		)
+		.optional(),
+	snapshot: z
+		.string()
+		.describe(
+			'Enables snapshot saving. You must inform an existing folder to save snapshots via this param.',
+		)
+		.optional(),
+	compare: z
+		.string()
+		.describe(
+			'Compares current execution with an existing snapshot. You must inform an existing folder where the snapshots are saved.',
+		)
+		.optional(),
+	shallow: z
+		.boolean()
+		.describe(
+			'Compares only if attributes output from node are the same, with no regards to nested JSON objects.',
+		)
+		.optional(),
+	githubWorkflow: z
+		.boolean()
+		.describe(
+			'Enables more lenient comparison for GitHub workflows. This is useful for reducing false positives when comparing Test workflows.',
+		)
+		.optional(),
+	skipList: z
+		.string()
+		.describe('File containing a comma separated list of workflow IDs to skip.')
+		.optional(),
+	retries: z
+		.number()
+		.int()
+		.default(1)
+		.describe('Retries failed workflows up to N tries. Default is 1. Set 0 to disable.'),
+	shortOutput: z
+		.boolean()
+		.describe('Omits the full execution information from output, displaying only summary.')
+		.optional(),
+});
+
+@Command({
+	name: 'execute-batch',
+	description: 'Executes multiple workflows once',
+	examples: [
+		'',
+		'--concurrency=10 --skipList=/data/skipList.json',
+		'--debug --output=/data/output.json',
+		'--ids=10,13,15 --shortOutput',
+		'--snapshot=/data/snapshots --shallow',
+		'--compare=/data/previousExecutionData --retries=2',
+	],
+	flagsSchema,
+})
+export class ExecuteBatch extends BaseCommand<z.infer<typeof flagsSchema>> {
 	static cancelled = false;
 
 	static workflowExecutionsProgress: IWorkflowExecutionProgress[][];
@@ -51,66 +174,13 @@ export class ExecuteBatch extends BaseCommand {
 
 	static instanceOwner: User;
 
-	static examples = [
-		'$ n8n executeBatch',
-		'$ n8n executeBatch --concurrency=10 --skipList=/data/skipList.txt',
-		'$ n8n executeBatch --debug --output=/data/output.json',
-		'$ n8n executeBatch --ids=10,13,15 --shortOutput',
-		'$ n8n executeBatch --snapshot=/data/snapshots --shallow',
-		'$ n8n executeBatch --compare=/data/previousExecutionData --retries=2',
-	];
-
-	static flags = {
-		help: Flags.help({ char: 'h' }),
-		debug: Flags.boolean({
-			description: 'Toggles on displaying all errors and debug messages.',
-		}),
-		ids: Flags.string({
-			description:
-				'Specifies workflow IDs to get executed, separated by a comma or a file containing the ids',
-		}),
-		concurrency: Flags.integer({
-			default: 1,
-			description:
-				'How many workflows can run in parallel. Defaults to 1 which means no concurrency.',
-		}),
-		output: Flags.string({
-			description:
-				'Enable execution saving, You must inform an existing folder to save execution via this param',
-		}),
-		snapshot: Flags.string({
-			description:
-				'Enables snapshot saving. You must inform an existing folder to save snapshots via this param.',
-		}),
-		compare: Flags.string({
-			description:
-				'Compares current execution with an existing snapshot. You must inform an existing folder where the snapshots are saved.',
-		}),
-		shallow: Flags.boolean({
-			description:
-				'Compares only if attributes output from node are the same, with no regards to nested JSON objects.',
-		}),
-
-		githubWorkflow: Flags.boolean({
-			description:
-				'Enables more lenient comparison for GitHub workflows. This is useful for reducing false positives when comparing Test workflows.',
-		}),
-
-		skipList: Flags.string({
-			description: 'File containing a comma separated list of workflow IDs to skip.',
-		}),
-		retries: Flags.integer({
-			description: 'Retries failed workflows up to N tries. Default is 1. Set 0 to disable.',
-			default: 1,
-		}),
-		shortOutput: Flags.boolean({
-			description: 'Omits the full execution information from output, displaying only summary.',
-		}),
-	};
-
 	static aliases = ['executeBatch'];
 
 	override needsCommunityPackages = true;
+
+	override needsExpressionEngine = true;
+
+	override needsCodeExecution = true;
 
 	/**
 	 * Gracefully handles exit.
@@ -165,7 +235,19 @@ export class ExecuteBatch extends BaseCommand {
 	}
 
 	async init() {
+		// Let the base command select the Redis lock provider before we switch to regular mode.
 		await super.init();
+
+		if (this.globalConfig.executions.mode === 'queue') {
+			this.logger.warn('`executeBatch` does not support queue mode. Falling back to regular mode.');
+			this.globalConfig.executions.mode = 'regular';
+		}
+
+		await this.initLicense();
+		await this.initPolicyEnforcement();
+		await this.initExecutionLimits();
+		await this.initExecutionLedger();
+		await this.initCommunityPackages();
 		await this.initBinaryDataService();
 		await this.initDataDeduplicationService();
 		await this.initExternalHooks();
@@ -173,7 +255,7 @@ export class ExecuteBatch extends BaseCommand {
 
 	// eslint-disable-next-line complexity
 	async run() {
-		const { flags } = await this.parse(ExecuteBatch);
+		const { flags } = this;
 		ExecuteBatch.debug = flags.debug;
 		ExecuteBatch.concurrency = flags.concurrency || 1;
 
@@ -243,12 +325,15 @@ export class ExecuteBatch extends BaseCommand {
 		if (flags.skipList !== undefined) {
 			if (fs.existsSync(flags.skipList)) {
 				const contents = fs.readFileSync(flags.skipList, { encoding: 'utf-8' });
-				skipIds.push(
-					...contents
-						.trimEnd()
-						.split(',')
-						.filter((id) => re.exec(id)),
-				);
+				try {
+					const parsedSkipList = JSON.parse(contents) as ISkipList[];
+					parsedSkipList.forEach((item) => {
+						skipIds.push(item.workflowId);
+					});
+				} catch (error) {
+					this.logger.error('Skip list file is not a valid JSON. Exiting.');
+					return;
+				}
 			} else {
 				this.logger.error('Skip list file not found. Exiting.');
 				return;
@@ -281,28 +366,20 @@ export class ExecuteBatch extends BaseCommand {
 			process.stdout.write(`Found ${allWorkflows.length} workflows to execute.\n`);
 		}
 
-		// Send a shallow copy of allWorkflows so we still have all workflow data.
-		const results = await this.runTests([...allWorkflows]);
+		const results = await this.runBatch(allWorkflows, flags.retries);
 
-		let { retries } = flags;
-
-		while (
-			retries > 0 &&
-			results.summary.warningExecutions + results.summary.failedExecutions > 0 &&
-			!ExecuteBatch.cancelled
-		) {
-			const failedWorkflowIds = results.summary.errors.map((execution) => execution.workflowId);
-			failedWorkflowIds.push(...results.summary.warnings.map((execution) => execution.workflowId));
-
-			const newWorkflowList = allWorkflows.filter((workflow) =>
-				failedWorkflowIds.includes(workflow.id),
-			);
-
-			const retryResults = await this.runTests(newWorkflowList);
-
-			this.mergeResults(results, retryResults);
-			// By now, `results` has been updated with the new successful executions.
-			retries--;
+		if (ExecuteBatch.githubWorkflow) {
+			if (results.summary.errors.length < 6) {
+				const errorMessage = results.summary.errors.map((error) => {
+					return `*${error.workflowId}*: ${error.error}`;
+				});
+				results.slackMessage = `*${
+					results.summary.errors.length
+				} Executions errors*. Workflows failing: ${errorMessage.join(' ')} `;
+			} else {
+				results.slackMessage = `*${results.summary.errors.length} Executions errors*`;
+			}
+			this.setOutput('slackMessage', JSON.stringify(results.slackMessage));
 		}
 
 		if (flags.output !== undefined) {
@@ -333,173 +410,62 @@ export class ExecuteBatch extends BaseCommand {
 		await this.stopProcess(true);
 
 		if (results.summary.failedExecutions > 0) {
-			this.exit(1);
+			process.exit(1);
 		}
-		this.exit(0);
 	}
 
-	mergeResults(results: IResult, retryResults: IResult) {
-		if (retryResults.summary.successfulExecutions === 0) {
-			// Nothing to replace.
-			return;
+	private async runBatch(workflows: IWorkflowBase[], retries: number): Promise<IResult> {
+		const outcomes = new Map<string, BatchExecutionOutcome>();
+		let pending = workflows;
+		for (let attempt = 0; pending.length > 0 && !ExecuteBatch.cancelled; attempt++) {
+			await this.runPass(pending, outcomes);
+			if (attempt >= retries) break;
+			pending = pending.filter(({ id }) => outcomes.get(id)?.retryable);
 		}
 
-		// Find successful executions and replace them on previous result.
-		retryResults.executions.forEach((newExecution) => {
-			if (newExecution.executionStatus === 'success') {
-				// Remove previous execution from list.
-				results.executions = results.executions.filter(
-					(previousExecutions) => previousExecutions.workflowId !== newExecution.workflowId,
-				);
+		const executions = Array.from(outcomes.values(), ({ execution }) => execution);
+		return summarizeExecutions(executions, workflows.length);
+	}
 
-				const errorIndex = results.summary.errors.findIndex(
-					(summaryInformation) => summaryInformation.workflowId === newExecution.workflowId,
-				);
-				if (errorIndex !== -1) {
-					// This workflow errored previously. Decrement error count.
-					results.summary.failedExecutions--;
-					// Remove from the list of errors.
-					results.summary.errors.splice(errorIndex, 1);
+	private async runPass(workflows: IWorkflowBase[], outcomes: Map<string, BatchExecutionOutcome>) {
+		if (ExecuteBatch.debug) this.initializeLogs();
+
+		const queue = workflows.values();
+		const runWorker = async (index: number) => {
+			for (const workflow of queue) {
+				if (ExecuteBatch.cancelled) {
+					process.stdout.write(`Thread ${index + 1} resolving and quitting.`);
+					return;
 				}
 
-				const warningIndex = results.summary.warnings.findIndex(
-					(summaryInformation) => summaryInformation.workflowId === newExecution.workflowId,
-				);
-				if (warningIndex !== -1) {
-					// This workflow errored previously. Decrement error count.
-					results.summary.warningExecutions--;
-					// Remove from the list of errors.
-					results.summary.warnings.splice(warningIndex, 1);
+				if (ExecuteBatch.debug) {
+					ExecuteBatch.workflowExecutionsProgress[index].push({
+						workflowId: workflow.id,
+						status: 'running',
+					});
+					this.updateStatus();
 				}
-				// Increment successful executions count and push it to all executions array.
-				results.summary.successfulExecutions++;
-				results.executions.push(newExecution);
+
+				const outcome = await this.startThread(workflow);
+				const status = outcome.execution.executionStatus;
+				if (ExecuteBatch.debug) {
+					const progress = ExecuteBatch.workflowExecutionsProgress[index];
+					progress[progress.length - 1].status = status;
+					this.updateStatus();
+				}
+
+				// A warning does not clear an earlier failure. Only a success does.
+				const previous = outcomes.get(workflow.id);
+				if (status === 'warning' && previous?.execution.executionStatus === 'error') continue;
+
+				// Keep the output in completion order when a retry replaces an earlier result.
+				if (previous) outcomes.delete(workflow.id);
+				outcomes.set(workflow.id, outcome);
 			}
-		});
-	}
-
-	private async runTests(allWorkflows: IWorkflowBase[]): Promise<IResult> {
-		const result: IResult = {
-			totalWorkflows: allWorkflows.length,
-			slackMessage: '',
-			summary: {
-				failedExecutions: 0,
-				warningExecutions: 0,
-				successfulExecutions: 0,
-				errors: [],
-				warnings: [],
-			},
-			coveredNodes: {},
-			executions: [],
 		};
 
-		if (ExecuteBatch.debug) {
-			this.initializeLogs();
-		}
-
-		return await new Promise(async (res) => {
-			const promisesArray = [];
-			for (let i = 0; i < ExecuteBatch.concurrency; i++) {
-				const promise = new Promise(async (resolve) => {
-					let workflow: IWorkflowBase | undefined;
-					while (allWorkflows.length > 0) {
-						workflow = allWorkflows.shift();
-						if (ExecuteBatch.cancelled) {
-							process.stdout.write(`Thread ${i + 1} resolving and quitting.`);
-							resolve(true);
-							break;
-						}
-						// This if shouldn't be really needed
-						// but it's a concurrency precaution.
-						if (workflow === undefined) {
-							resolve(true);
-							return;
-						}
-
-						if (ExecuteBatch.debug) {
-							ExecuteBatch.workflowExecutionsProgress[i].push({
-								workflowId: workflow.id,
-								status: 'running',
-							});
-							this.updateStatus();
-						}
-
-						await this.startThread(workflow).then((executionResult) => {
-							if (ExecuteBatch.debug) {
-								ExecuteBatch.workflowExecutionsProgress[i].pop();
-							}
-							result.executions.push(executionResult);
-							if (executionResult.executionStatus === 'success') {
-								if (ExecuteBatch.debug) {
-									ExecuteBatch.workflowExecutionsProgress[i].push({
-										workflowId: workflow!.id,
-										status: 'success',
-									});
-									this.updateStatus();
-								}
-								result.summary.successfulExecutions++;
-								const nodeNames = Object.keys(executionResult.coveredNodes);
-
-								nodeNames.map((nodeName) => {
-									if (result.coveredNodes[nodeName] === undefined) {
-										result.coveredNodes[nodeName] = 0;
-									}
-									result.coveredNodes[nodeName] += executionResult.coveredNodes[nodeName];
-								});
-							} else if (executionResult.executionStatus === 'warning') {
-								result.summary.warningExecutions++;
-								result.summary.warnings.push({
-									workflowId: executionResult.workflowId,
-									error: executionResult.error!,
-								});
-								if (ExecuteBatch.debug) {
-									ExecuteBatch.workflowExecutionsProgress[i].push({
-										workflowId: workflow!.id,
-										status: 'warning',
-									});
-									this.updateStatus();
-								}
-							} else if (executionResult.executionStatus === 'error') {
-								result.summary.failedExecutions++;
-								result.summary.errors.push({
-									workflowId: executionResult.workflowId,
-									error: executionResult.error!,
-								});
-								if (ExecuteBatch.debug) {
-									ExecuteBatch.workflowExecutionsProgress[i].push({
-										workflowId: workflow!.id,
-										status: 'error',
-									});
-									this.updateStatus();
-								}
-							} else {
-								throw new UnexpectedError('Wrong execution status - cannot proceed');
-							}
-						});
-					}
-
-					resolve(true);
-				});
-
-				promisesArray.push(promise);
-			}
-
-			await Promise.allSettled(promisesArray);
-			if (ExecuteBatch.githubWorkflow) {
-				if (result.summary.errors.length < 6) {
-					const errorMessage = result.summary.errors.map((error) => {
-						return `*${error.workflowId}*: ${error.error}`;
-					});
-					result.slackMessage = `*${
-						result.summary.errors.length
-					} Executions errors*. Workflows failing: ${errorMessage.join(' ')} `;
-				} else {
-					result.slackMessage = `*${result.summary.errors.length} Executions errors*`;
-				}
-				this.setOutput('slackMessage', JSON.stringify(result.slackMessage));
-			}
-			res(result);
-		});
+		const workerCount = Math.min(ExecuteBatch.concurrency, workflows.length);
+		await Promise.all(Array.from({ length: workerCount }, async (_, i) => await runWorker(i)));
 	}
 
 	setOutput(key: string, value: any) {
@@ -563,7 +529,7 @@ export class ExecuteBatch extends BaseCommand {
 		}
 	}
 
-	async startThread(workflowData: IWorkflowBase): Promise<IExecutionResult> {
+	async startThread(workflowData: IWorkflowBase): Promise<BatchExecutionOutcome> {
 		// This will be the object returned by the promise.
 		// It will be updated according to execution progress below.
 		const executionResult: IExecutionResult = {
@@ -592,7 +558,7 @@ export class ExecuteBatch extends BaseCommand {
 					const parts = note.split('=');
 					if (parts.length === 2) {
 						if (nodeEdgeCases[node.name] === undefined) {
-							nodeEdgeCases[node.name] = {} as INodeSpecialCase;
+							nodeEdgeCases[node.name] = {};
 						}
 						if (parts[0] === 'CAP_RESULTS_LENGTH') {
 							nodeEdgeCases[node.name].capResults = parseInt(parts[1], 10);
@@ -612,20 +578,20 @@ export class ExecuteBatch extends BaseCommand {
 
 		const workflowRunner = Container.get(WorkflowRunner);
 
-		if (config.getEnv('executions.mode') === 'queue') {
-			this.logger.warn('`executeBatch` does not support queue mode. Falling back to regular mode.');
-			workflowRunner.setExecutionMode('regular');
-		}
-
 		return await new Promise(async (resolve) => {
 			let gotCancel = false;
+			let refused = false;
 
-			// Timeouts execution after 5 minutes.
 			const timeoutTimer = setTimeout(() => {
 				gotCancel = true;
-				executionResult.error = 'Workflow execution timed out.';
-				executionResult.executionStatus = 'warning';
-				resolve(executionResult);
+				resolve({
+					execution: {
+						...executionResult,
+						error: 'Workflow execution timed out.',
+						executionStatus: 'warning',
+					},
+					retryable: true,
+				});
 			}, ExecuteBatch.executionTimeout);
 
 			try {
@@ -633,7 +599,7 @@ export class ExecuteBatch extends BaseCommand {
 
 				const runData: IWorkflowExecutionDataProcess = {
 					executionMode: 'cli',
-					startNodes: [{ name: startingNode.name, sourceData: null }],
+					triggerToStartFrom: { name: startingNode.name },
 					workflowData,
 					userId: ExecuteBatch.instanceOwner.id,
 				};
@@ -656,17 +622,20 @@ export class ExecuteBatch extends BaseCommand {
 						(Date.parse(data.stoppedAt as unknown as string) -
 							Date.parse(data.startedAt as unknown as string)) /
 						1000;
+					// oxlint-disable-next-line typescript/no-deprecated
 					executionResult.finished = data?.finished !== undefined;
 
 					const resultError = data.data.resultData.error;
 					if (resultError) {
+						logPolicyCheckFailure(resultError, this.logger);
+						refused = isPolicyError(resultError);
 						executionResult.error = resultError.description || resultError.message;
 						if (data.data.resultData.lastNodeExecuted !== undefined) {
 							executionResult.error += ` on node ${data.data.resultData.lastNodeExecuted}`;
 						}
 						executionResult.executionStatus = 'error';
 
-						if (this.shouldBeConsideredAsWarning(executionResult.error || '')) {
+						if (!refused && this.shouldBeConsideredAsWarning(executionResult.error || '')) {
 							executionResult.executionStatus = 'warning';
 						}
 					} else {
@@ -829,16 +798,20 @@ export class ExecuteBatch extends BaseCommand {
 					}
 				}
 			} catch (e) {
-				this.errorReporter.error(e, {
-					extra: {
-						workflowId: workflowData.id,
-					},
-				});
-				executionResult.error = `Workflow failed to execute: ${(e as Error).message}`;
+				logPolicyCheckFailure(e, this.logger);
+				refused = isPolicyError(e);
+				if (!isPolicyRefusal(e)) {
+					this.errorReporter.error(e, { extra: { workflowId: workflowData.id } });
+				}
+				const message = getErrorMessage(e);
+				executionResult.error = refused ? message : `Workflow failed to execute: ${message}`;
 				executionResult.executionStatus = 'error';
 			}
 			clearTimeout(timeoutTimer);
-			resolve(executionResult);
+			resolve({
+				execution: executionResult,
+				retryable: !refused && executionResult.executionStatus !== 'success',
+			});
 		});
 	}
 }

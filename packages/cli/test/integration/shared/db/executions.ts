@@ -1,15 +1,19 @@
+import { mockInstance } from '@n8n/backend-test-utils';
+import type { ExecutionEntity } from '@n8n/db';
+import {
+	ExecutionData,
+	ExecutionMetadata,
+	ExecutionRepository,
+	AnnotationTagRepository,
+} from '@n8n/db';
 import { Container } from '@n8n/di';
-import type { AnnotationVote, IWorkflowBase } from 'n8n-workflow';
+import { DataSource } from '@n8n/typeorm';
+import { stringify } from 'flatted';
+import type { AnnotationVote, ExecutionStatus, IWorkflowBase } from 'n8n-workflow';
+import { createEmptyRunExecutionData } from 'n8n-workflow';
 
-import type { ExecutionData } from '@/databases/entities/execution-data';
-import type { ExecutionEntity } from '@/databases/entities/execution-entity';
-import { AnnotationTagRepository } from '@/databases/repositories/annotation-tag.repository.ee';
-import { ExecutionDataRepository } from '@/databases/repositories/execution-data.repository';
-import { ExecutionMetadataRepository } from '@/databases/repositories/execution-metadata.repository';
-import { ExecutionRepository } from '@/databases/repositories/execution.repository';
 import { ExecutionService } from '@/executions/execution.service';
 import { Telemetry } from '@/telemetry';
-import { mockInstance } from '@test/mocking';
 
 mockInstance(Telemetry);
 
@@ -32,19 +36,39 @@ export async function createExecution(
 	>,
 	workflow: IWorkflowBase,
 ) {
-	const { data, finished, mode, startedAt, stoppedAt, waitTill, status, deletedAt, metadata } =
-		attributes;
+	const {
+		data,
+		finished,
+		mode,
+		startedAt,
+		stoppedAt,
+		waitTill,
+		status,
+		deletedAt,
+		metadata,
+		createdAt,
+		jsonSizeBytes,
+		binaryDataSizeBytes,
+		workflowVersionId,
+		tracingContext,
+		startedById,
+	} = attributes;
 
 	const execution = await Container.get(ExecutionRepository).save({
 		finished: finished ?? true,
 		mode: mode ?? 'manual',
-		createdAt: new Date(),
-		startedAt: startedAt ?? new Date(),
+		createdAt: createdAt ?? new Date(),
+		startedAt: startedAt === undefined ? new Date() : startedAt,
 		...(workflow !== undefined && { workflowId: workflow.id }),
 		stoppedAt: stoppedAt ?? new Date(),
 		waitTill: waitTill ?? null,
 		status: status ?? 'success',
 		deletedAt,
+		...(jsonSizeBytes !== undefined && { jsonSizeBytes }),
+		...(binaryDataSizeBytes !== undefined && { binaryDataSizeBytes }),
+		...(workflowVersionId !== undefined && { workflowVersionId }),
+		...(tracingContext !== undefined && { tracingContext }),
+		...(startedById !== undefined && { startedById }),
 	});
 
 	if (metadata?.length) {
@@ -54,14 +78,16 @@ export async function createExecution(
 			execution: { id: execution.id },
 		}));
 
-		await Container.get(ExecutionMetadataRepository).save(metadataToSave);
+		await Container.get(DataSource).getRepository(ExecutionMetadata).save(metadataToSave);
 	}
 
-	await Container.get(ExecutionDataRepository).save({
-		data: data ?? '[]',
-		workflowData: workflow ?? {},
-		executionId: execution.id,
-	});
+	await Container.get(DataSource)
+		.getRepository(ExecutionData)
+		.save({
+			data: data ?? stringify(createEmptyRunExecutionData()),
+			workflowData: workflow ?? {},
+			executionId: execution.id,
+		});
 
 	return execution;
 }
@@ -91,6 +117,20 @@ export async function createWaitingExecution(workflow: IWorkflowBase) {
 		{ finished: false, waitTill: new Date(), status: 'waiting' },
 		workflow,
 	);
+}
+
+/**
+ * Store an execution with a given status in the DB and assign it to a workflow.
+ */
+export async function createdExecutionWithStatus(workflow: IWorkflowBase, status: ExecutionStatus) {
+	const execution: Partial<ExecutionEntity> = {
+		status,
+		finished: status === 'success' ? true : false,
+		stoppedAt: ['crashed', 'error'].includes(status) ? new Date() : undefined,
+		waitTill: status === 'waiting' ? new Date() : undefined,
+	};
+
+	return await createExecution(execution, workflow);
 }
 
 export async function annotateExecution(

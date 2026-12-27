@@ -1,7 +1,6 @@
 import type { BaseLanguageModel } from '@langchain/core/language_models/base';
-import { HumanMessage } from '@langchain/core/messages';
-import { SystemMessagePromptTemplate, ChatPromptTemplate } from '@langchain/core/prompts';
-import { OutputFixingParser, StructuredOutputParser } from 'langchain/output_parsers';
+import { OutputFixingParser, StructuredOutputParser } from '@langchain/classic/output_parsers';
+import { sleep } from '@n8n/utils/sleep';
 import { NodeOperationError, NodeConnectionTypes } from 'n8n-workflow';
 import type {
 	IDataObject,
@@ -11,9 +10,18 @@ import type {
 	INodeType,
 	INodeTypeDescription,
 } from 'n8n-workflow';
-import { z } from 'zod';
 
-import { getTracingConfig } from '@utils/tracing';
+import { getBatchingOptionFields } from '@n8n/ai-utilities';
+import { wrapLangChainParserError } from '@utils/output_parsers/langchainParserError';
+
+import {
+	buildClassificationSchema,
+	findReservedCategory,
+	FALLBACK_KEY,
+	type Category,
+	type ClassificationResult,
+} from './classification';
+import { processItem } from './processItem';
 
 const SYSTEM_PROMPT_TEMPLATE =
 	"Please classify the text provided by the user into one of the following categories: {categories}, and use the provided formatting instructions below. Don't explain, and only output the json.";
@@ -28,14 +36,63 @@ const configuredOutputs = (parameters: INodeParameters) => {
 	return ret;
 };
 
+const OTHER_LABEL = 'Other';
+
+/** One item can match several branches, and a shared object would carry one branch's writes onto the rest. */
+function routeItem(options: {
+	result: ClassificationResult;
+	item: INodeExecutionData;
+	itemIndex: number;
+	categories: Category[];
+	hasOtherBranch: boolean;
+	withConfidence: boolean;
+	returnData: INodeExecutionData[][];
+}): void {
+	const { result, item, itemIndex, categories, hasOtherBranch, withConfidence, returnData } =
+		options;
+
+	const scores = result.scores
+		? Object.fromEntries(
+				categories
+					.filter((category) => result.scores?.[category.category] !== undefined)
+					.map((category) => [category.category, result.scores?.[category.category]]),
+			)
+		: undefined;
+
+	const copy = (label: string, decisionKey: string): INodeExecutionData => {
+		const json = { ...item.json };
+
+		if (withConfidence) {
+			const confidence = result.scores?.[decisionKey];
+			json.classification = {
+				category: label,
+				...(confidence !== undefined && { confidence }),
+				// A fresh object per branch, so a downstream node mutating one copy
+				// cannot reach the scores the other branches carry
+				...(scores && Object.keys(scores).length > 0 && { scores: { ...scores } }),
+			};
+		}
+
+		return { ...item, json, pairedItem: { item: itemIndex } };
+	};
+
+	categories.forEach((category, index) => {
+		if (result.matched.includes(category.category))
+			returnData[index].push(copy(category.category, category.category));
+	});
+
+	if (hasOtherBranch && result.fallback)
+		returnData[returnData.length - 1].push(copy(OTHER_LABEL, FALLBACK_KEY));
+}
+
 export class TextClassifier implements INodeType {
 	description: INodeTypeDescription = {
 		displayName: 'Text Classifier',
 		name: 'textClassifier',
-		icon: 'fa:tags',
+		icon: 'node:text-classifier',
 		iconColor: 'black',
 		group: ['transform'],
-		version: 1,
+		version: [1, 1.1],
 		description: 'Classify your text into distinct categories',
 		codex: {
 			categories: ['AI'],
@@ -63,6 +120,13 @@ export class TextClassifier implements INodeType {
 			},
 		],
 		outputs: `={{(${configuredOutputs})($parameter)}}`,
+		builderHint: {
+			inputs: {
+				ai_languageModel: { required: true },
+			},
+			searchHint:
+				'Each category defined creates a separate output branch. Output 0 corresponds to the first category, output 1 to the second, and so on. Use .output(index).to() to connect from a specific category. @example textClassifier.output(0).to(nodeA) and textClassifier.output(1).to(nodeB)',
+		},
 		properties: [
 			{
 				displayName: 'Text to Classify',
@@ -109,6 +173,18 @@ export class TextClassifier implements INodeType {
 				],
 			},
 			{
+				displayName:
+					'Confidence scores are estimates from the model, not measured probabilities. They can change between runs, so treat them as a rough signal, not a threshold.',
+				name: 'confidenceScoresNotice',
+				type: 'notice',
+				default: '',
+				displayOptions: {
+					show: {
+						'/options.includeConfidenceScores': [true],
+					},
+				},
+			},
+			{
 				displayName: 'Options',
 				name: 'options',
 				type: 'collection',
@@ -141,6 +217,14 @@ export class TextClassifier implements INodeType {
 						],
 					},
 					{
+						displayName: 'Include Confidence Scores',
+						name: 'includeConfidenceScores',
+						type: 'boolean',
+						default: false,
+						description:
+							"Whether to add a classification field to each item with the model's confidence score for every category",
+					},
+					{
 						displayName: 'System Prompt Template',
 						name: 'systemPromptTemplate',
 						type: 'string',
@@ -158,6 +242,11 @@ export class TextClassifier implements INodeType {
 						description:
 							'Whether to enable auto-fixing (may trigger an additional LLM call if output is broken)',
 					},
+					getBatchingOptionFields({
+						show: {
+							'@version': [{ _cnd: { gte: 1.1 } }],
+						},
+					}),
 				],
 			},
 		],
@@ -165,16 +254,19 @@ export class TextClassifier implements INodeType {
 
 	async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
 		const items = this.getInputData();
+		const batchSize = this.getNodeParameter('options.batching.batchSize', 0, 5) as number;
+		const delayBetweenBatches = this.getNodeParameter(
+			'options.batching.delayBetweenBatches',
+			0,
+			0,
+		) as number;
 
 		const llm = (await this.getInputConnectionData(
 			NodeConnectionTypes.AiLanguageModel,
 			0,
 		)) as BaseLanguageModel;
 
-		const categories = this.getNodeParameter('categories.categories', 0, []) as Array<{
-			category: string;
-			description: string;
-		}>;
+		const categories = this.getNodeParameter('categories.categories', 0, []) as Category[];
 
 		if (categories.length === 0) {
 			throw new NodeOperationError(this.getNode(), 'At least one category must be defined');
@@ -185,24 +277,25 @@ export class TextClassifier implements INodeType {
 			fallback?: string;
 			systemPromptTemplate?: string;
 			enableAutoFixing: boolean;
+			includeConfidenceScores?: boolean;
 		};
 		const multiClass = options?.multiClass ?? false;
 		const fallback = options?.fallback ?? 'discard';
+		const withConfidence = options?.includeConfidenceScores ?? false;
 
-		const schemaEntries = categories.map((cat) => [
-			cat.category,
-			z
-				.boolean()
-				.describe(
-					`Should be true if the input has category "${cat.category}" (description: ${cat.description})`,
-				),
-		]);
-		if (fallback === 'other')
-			schemaEntries.push([
-				'fallback',
-				z.boolean().describe('Should be true if none of the other categories apply'),
-			]);
-		const schema = z.object(Object.fromEntries(schemaEntries));
+		const reserved = withConfidence ? findReservedCategory(categories) : undefined;
+		if (reserved) {
+			throw new NodeOperationError(
+				this.getNode(),
+				`The category name "${reserved}" is reserved when confidence scores are on`,
+				{
+					description:
+						'The node reports the scores under that name. Rename the category, or turn off Include Confidence Scores.',
+				},
+			);
+		}
+
+		const schema = buildClassificationSchema(categories, fallback === 'other', withConfidence);
 
 		const structuredParser = StructuredOutputParser.fromZodSchema(schema);
 
@@ -223,52 +316,94 @@ export class TextClassifier implements INodeType {
 			{ length: categories.length + (fallback === 'other' ? 1 : 0) },
 			(_) => [],
 		);
-		for (let itemIdx = 0; itemIdx < items.length; itemIdx++) {
-			const item = items[itemIdx];
-			item.pairedItem = { item: itemIdx };
-			const input = this.getNodeParameter('inputText', itemIdx) as string;
-			const inputPrompt = new HumanMessage(input);
 
-			const systemPromptTemplateOpt = this.getNodeParameter(
-				'options.systemPromptTemplate',
-				itemIdx,
-				SYSTEM_PROMPT_TEMPLATE,
-			) as string;
-			const systemPromptTemplate = SystemMessagePromptTemplate.fromTemplate(
-				`${systemPromptTemplateOpt ?? SYSTEM_PROMPT_TEMPLATE}
-{format_instructions}
-${multiClassPrompt}
-${fallbackPrompt}`,
-			);
+		if (this.getNode().typeVersion >= 1.1 && batchSize > 1) {
+			for (let i = 0; i < items.length; i += batchSize) {
+				const batch = items.slice(i, i + batchSize);
+				const batchPromises = batch.map(async (_item, batchItemIndex) => {
+					const itemIndex = i + batchItemIndex;
 
-			const messages = [
-				await systemPromptTemplate.format({
-					categories: categories.map((cat) => cat.category).join(', '),
-					format_instructions: parser.getFormatInstructions(),
-				}),
-				inputPrompt,
-			];
-			const prompt = ChatPromptTemplate.fromMessages(messages);
-			const chain = prompt.pipe(llm).pipe(parser).withConfig(getTracingConfig(this));
-
-			try {
-				const output = await chain.invoke(messages);
-
-				categories.forEach((cat, idx) => {
-					if (output[cat.category]) returnData[idx].push(item);
+					return await processItem(
+						this,
+						itemIndex,
+						llm,
+						parser,
+						categories,
+						multiClassPrompt,
+						fallbackPrompt,
+					);
 				});
-				if (fallback === 'other' && output.fallback) returnData[returnData.length - 1].push(item);
-			} catch (error) {
-				if (this.continueOnFail()) {
-					returnData[0].push({
-						json: { error: error.message },
-						pairedItem: { item: itemIdx },
-					});
 
-					continue;
+				const batchResults = await Promise.allSettled(batchPromises);
+
+				batchResults.forEach((response, batchItemIndex) => {
+					const index = i + batchItemIndex;
+					if (response.status === 'rejected') {
+						const error = wrapLangChainParserError(response.reason, this.getNode(), index);
+						if (this.continueOnFail()) {
+							returnData[0].push({
+								json: { error: error.message },
+								pairedItem: { item: index },
+							});
+							return;
+						} else {
+							throw new NodeOperationError(this.getNode(), error);
+						}
+					} else {
+						routeItem({
+							result: response.value,
+							item: items[index],
+							itemIndex: index,
+							categories,
+							hasOtherBranch: fallback === 'other',
+							withConfidence,
+							returnData,
+						});
+					}
+				});
+
+				// Add delay between batches if not the last batch
+				if (i + batchSize < items.length && delayBetweenBatches > 0) {
+					await sleep(delayBetweenBatches);
 				}
+			}
+		} else {
+			for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
+				const item = items[itemIndex];
 
-				throw error;
+				try {
+					const output = await processItem(
+						this,
+						itemIndex,
+						llm,
+						parser,
+						categories,
+						multiClassPrompt,
+						fallbackPrompt,
+					);
+
+					routeItem({
+						result: output,
+						item,
+						itemIndex,
+						categories,
+						hasOtherBranch: fallback === 'other',
+						withConfidence,
+						returnData,
+					});
+				} catch (error) {
+					const executionError = wrapLangChainParserError(error, this.getNode(), itemIndex);
+					if (this.continueOnFail()) {
+						returnData[0].push({
+							json: { error: executionError.message },
+							pairedItem: { item: itemIndex },
+						});
+
+						continue;
+					}
+
+					throw executionError;
+				}
 			}
 		}
 

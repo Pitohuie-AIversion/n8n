@@ -1,6 +1,9 @@
 {
     "type": "object",
     "properties": {
+        "agenda": {
+            "type": "string"
+        },
         "created_at": {
             "type": "string"
         },
@@ -19,9 +22,6 @@
         "start_time": {
             "type": "string"
         },
-        "supportGoLive": {
-            "type": "boolean"
-        },
         "timezone": {
             "type": "string"
         },
@@ -35,5 +35,5 @@
             "type": "string"
         }
     },
-    "version": 1
+    "version": 3
 }

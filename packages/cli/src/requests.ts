@@ -1,32 +1,26 @@
-import type { ProjectIcon, ProjectRole, ProjectType } from '@n8n/api-types';
-import type { Scope } from '@n8n/permissions';
-import type express from 'express';
+import type { ProjectIcon, ProjectType } from '@n8n/api-types';
+import type {
+	APIRequest,
+	AuthenticatedRequest,
+	Project,
+	User,
+	UserKind,
+	ListQueryDb,
+	WorkflowHistory,
+} from '@n8n/db';
+import type {
+	AssignableGlobalRole,
+	AssignableProjectRole,
+	GlobalRole,
+	ProjectRole,
+	Scope,
+} from '@n8n/permissions';
+import type { Request } from 'express';
 import type {
 	ICredentialDataDecryptedObject,
-	IDataObject,
 	INodeCredentialTestRequest,
 	IPersonalizationSurveyAnswersV4,
-	IUser,
 } from 'n8n-workflow';
-
-import type { CredentialsEntity } from '@/databases/entities/credentials-entity';
-import type { Project } from '@/databases/entities/project';
-import type { AssignableRole, GlobalRole, User } from '@/databases/entities/user';
-import type { Variables } from '@/databases/entities/variables';
-import type { WorkflowEntity } from '@/databases/entities/workflow-entity';
-import type { WorkflowHistory } from '@/databases/entities/workflow-history';
-import type { SecretsProvider, SecretsProviderState } from '@/interfaces';
-
-import type { ScopesField } from './services/role.service';
-
-export type APIRequest<
-	RouteParams = {},
-	ResponseBody = {},
-	RequestBody = {},
-	RequestQuery = {},
-> = express.Request<RouteParams, ResponseBody, RequestBody, RequestQuery> & {
-	browserId?: string;
-};
 
 export type AuthlessRequest<
 	RouteParams = {},
@@ -34,23 +28,6 @@ export type AuthlessRequest<
 	RequestBody = {},
 	RequestQuery = {},
 > = APIRequest<RouteParams, ResponseBody, RequestBody, RequestQuery>;
-
-export type AuthenticatedRequest<
-	RouteParams = {},
-	ResponseBody = {},
-	RequestBody = {},
-	RequestQuery = {},
-> = Omit<APIRequest<RouteParams, ResponseBody, RequestBody, RequestQuery>, 'user' | 'cookies'> & {
-	user: User;
-	cookies: Record<string, string | undefined>;
-	headers: express.Request['headers'] & {
-		'push-ref': string;
-	};
-};
-
-// ----------------------------------
-//            list query
-// ----------------------------------
 
 export namespace ListQuery {
 	export type Request = AuthenticatedRequest<{}, {}, {}, Params> & {
@@ -72,64 +49,20 @@ export namespace ListQuery {
 		take?: number;
 		sortBy?: string;
 	};
-
-	/**
-	 * Slim workflow returned from a list query operation.
-	 */
-	export namespace Workflow {
-		type OptionalBaseFields = 'name' | 'active' | 'versionId' | 'createdAt' | 'updatedAt' | 'tags';
-
-		type BaseFields = Pick<WorkflowEntity, 'id'> &
-			Partial<Pick<WorkflowEntity, OptionalBaseFields>>;
-
-		type SharedField = Partial<Pick<WorkflowEntity, 'shared'>>;
-
-		type SortingField = 'createdAt' | 'updatedAt' | 'name';
-
-		export type SortOrder = `${SortingField}:asc` | `${SortingField}:desc`;
-
-		type OwnedByField = { ownedBy: SlimUser | null; homeProject: SlimProject | null };
-
-		export type Plain = BaseFields;
-
-		export type WithSharing = BaseFields & SharedField;
-
-		export type WithOwnership = BaseFields & OwnedByField;
-
-		type SharedWithField = { sharedWith: SlimUser[]; sharedWithProjects: SlimProject[] };
-
-		export type WithOwnedByAndSharedWith = BaseFields &
-			OwnedByField &
-			SharedWithField &
-			SharedField;
-
-		export type WithScopes = BaseFields & ScopesField & SharedField;
-	}
-
-	export namespace Credentials {
-		type OwnedByField = { homeProject: SlimProject | null };
-
-		type SharedField = Partial<Pick<CredentialsEntity, 'shared'>>;
-
-		type SharedWithField = { sharedWithProjects: SlimProject[] };
-
-		export type WithSharing = CredentialsEntity & SharedField;
-
-		export type WithOwnedByAndSharedWith = CredentialsEntity &
-			OwnedByField &
-			SharedWithField &
-			SharedField;
-
-		export type WithScopes = CredentialsEntity & ScopesField & SharedField;
-	}
 }
 
-type SlimUser = Pick<IUser, 'id' | 'email' | 'firstName' | 'lastName'>;
-export type SlimProject = Pick<Project, 'id' | 'type' | 'name' | 'icon'>;
+export function appendListQueryOptions(req: Request, options: ListQuery.Options) {
+	const listReq = req as ListQuery.Request;
+	listReq.listQueryOptions = { ...listReq.listQueryOptions, ...options };
+}
+
+// ----------------------------------
+//            list query
+// ----------------------------------
 
 export function hasSharing(
-	workflows: ListQuery.Workflow.Plain[] | ListQuery.Workflow.WithSharing[],
-): workflows is ListQuery.Workflow.WithSharing[] {
+	workflows: ListQueryDb.Workflow.Plain[] | ListQueryDb.Workflow.WithSharing[],
+): workflows is ListQueryDb.Workflow.WithSharing[] {
 	return workflows.some((w) => 'shared' in w);
 }
 
@@ -141,10 +74,13 @@ export declare namespace CredentialRequest {
 	type CredentialProperties = Partial<{
 		id: string; // deleted if sent
 		name: string;
+		description: string | null;
 		type: string;
 		data: ICredentialDataDecryptedObject;
 		projectId?: string;
 		isManaged?: boolean;
+		isGlobal?: boolean;
+		isResolvable?: boolean;
 	}>;
 
 	type Get = AuthenticatedRequest<{ credentialId: string }, {}, {}, Record<string, string>>;
@@ -178,7 +114,10 @@ export declare namespace CredentialRequest {
 		{},
 		{},
 		{},
-		{ workflowId: string } | { projectId: string }
+		({ workflowId: string } | { projectId: string }) & {
+			forAgent?: 'true' | 'false';
+			forAssistant?: 'true' | 'false';
+		}
 	>;
 }
 
@@ -201,7 +140,7 @@ export declare namespace UserRequest {
 			email: string;
 			inviteAcceptUrl?: string;
 			emailSent: boolean;
-			role: AssignableRole;
+			role: AssignableGlobalRole;
 		};
 		error?: string;
 	};
@@ -213,13 +152,6 @@ export declare namespace UserRequest {
 		{ transferId?: string; includeRole: boolean }
 	>;
 
-	export type Get = AuthenticatedRequest<
-		{ id: string; email: string; identifier: string },
-		{},
-		{},
-		{ limit?: number; offset?: number; cursor?: string; includeRole?: boolean; projectId?: string }
-	>;
-
 	export type PasswordResetLink = AuthenticatedRequest<{ id: string }, {}, {}, {}>;
 }
 
@@ -228,6 +160,7 @@ export declare namespace UserRequest {
 // ----------------------------------
 
 export declare namespace MFA {
+	type Enforce = AuthenticatedRequest<{}, {}, { enforce: boolean }, {}>;
 	type Verify = AuthenticatedRequest<{}, {}, { mfaCode: string }, {}>;
 	type Activate = AuthenticatedRequest<{}, {}, { mfaCode: string }, {}>;
 	type Disable = AuthenticatedRequest<{}, {}, { mfaCode?: string; mfaRecoveryCode?: string }, {}>;
@@ -259,7 +192,22 @@ export declare namespace OAuthRequest {
 
 	namespace OAuth2Credential {
 		type Auth = AuthenticatedRequest<{}, {}, {}, { id: string }>;
-		type Callback = AuthenticatedRequest<{}, {}, {}, { code: string; state: string }>;
+		type Callback = AuthenticatedRequest<
+			{},
+			{},
+			{},
+			// `admin_consent` arrives when an administrator approves the app for an
+			// organisation, which reuses the same reply URL. The error pair arrives with
+			// it, or when the authorization server refuses the request (RFC 6749 4.1.2.1).
+			{
+				code: string;
+				state: string;
+				admin_consent?: string;
+				error?: string;
+				error_description?: string;
+				iss?: string;
+			}
+		>;
 	}
 }
 
@@ -281,11 +229,7 @@ export declare namespace AnnotationTagsRequest {
 export declare namespace NodeRequest {
 	type GetAll = AuthenticatedRequest;
 
-	type Post = AuthenticatedRequest<{}, {}, { name?: string }>;
-
 	type Delete = AuthenticatedRequest<{}, {}, {}, { name: string }>;
-
-	type Update = Post;
 }
 
 // ----------------------------------
@@ -293,43 +237,7 @@ export declare namespace NodeRequest {
 // ----------------------------------
 
 export declare namespace LicenseRequest {
-	type Activate = AuthenticatedRequest<{}, {}, { activationKey: string }, {}>;
-}
-
-// ----------------------------------
-//           /variables
-// ----------------------------------
-//
-export declare namespace VariablesRequest {
-	type CreateUpdatePayload = Omit<Variables, 'id'> & { id?: unknown };
-
-	type GetAll = AuthenticatedRequest;
-	type Get = AuthenticatedRequest<{ id: string }, {}, {}, {}>;
-	type Create = AuthenticatedRequest<{}, {}, CreateUpdatePayload, {}>;
-	type Update = AuthenticatedRequest<{ id: string }, {}, CreateUpdatePayload, {}>;
-	type Delete = Get;
-}
-
-export declare namespace ExternalSecretsRequest {
-	type GetProviderResponse = Pick<SecretsProvider, 'displayName' | 'name' | 'properties'> & {
-		icon: string;
-		connected: boolean;
-		connectedAt: Date | null;
-		state: SecretsProviderState;
-		data: IDataObject;
-	};
-
-	type GetProviders = AuthenticatedRequest;
-	type GetProvider = AuthenticatedRequest<{ provider: string }, GetProviderResponse>;
-	type SetProviderSettings = AuthenticatedRequest<{ provider: string }, {}, IDataObject>;
-	type TestProviderSettings = SetProviderSettings;
-	type SetProviderConnected = AuthenticatedRequest<
-		{ provider: string },
-		{},
-		{ connected: boolean }
-	>;
-
-	type UpdateProvider = AuthenticatedRequest<{ provider: string }>;
+	type Activate = AuthenticatedRequest<{}, {}, { activationKey: string; eulaUri?: string }, {}>;
 }
 
 // ----------------------------------
@@ -339,7 +247,7 @@ export declare namespace ExternalSecretsRequest {
 export declare namespace WorkflowHistoryRequest {
 	type GetList = AuthenticatedRequest<
 		{ workflowId: string },
-		Array<Omit<WorkflowHistory, 'nodes' | 'connections'>>,
+		Array<Omit<WorkflowHistory, 'nodes' | 'connections' | 'nodeGroups'>>,
 		{},
 		ListQuery.Options
 	>;
@@ -365,7 +273,7 @@ export declare namespace ActiveWorkflowRequest {
 
 export declare namespace ProjectRequest {
 	type GetMyProjectsResponse = Array<
-		Project & { role: ProjectRole | GlobalRole; scopes?: Scope[] }
+		Project & { role: ProjectRole | AssignableProjectRole | GlobalRole; scopes?: Scope[] }
 	>;
 
 	type ProjectRelationResponse = {
@@ -373,15 +281,34 @@ export declare namespace ProjectRequest {
 		email: string;
 		firstName: string;
 		lastName: string;
-		role: ProjectRole;
+		kind: UserKind;
+		role: ProjectRole | AssignableProjectRole;
+	};
+	/**
+	 * A user who reaches a project through a global role instead of a project
+	 * relation. Instance owners and admins always have full project access, so
+	 * the member list shows them even when no relation row exists.
+	 */
+	type ProjectImplicitMemberResponse = {
+		id: string;
+		email: string;
+		firstName: string;
+		lastName: string;
+		kind: UserKind;
+		globalRole: { slug: string; displayName: string };
 	};
 	type ProjectWithRelations = {
 		id: string;
 		name: string | undefined;
-		icon: ProjectIcon;
+		icon: ProjectIcon | null;
 		type: ProjectType;
+		description: string | null;
+		customTelemetryTags: Array<{ key: string; value: string }>;
+		creatorId: string | null;
 		relations: ProjectRelationResponse[];
+		implicitMembers: ProjectImplicitMemberResponse[];
 		scopes: Scope[];
+		rolesManaged: boolean;
 	};
 }
 

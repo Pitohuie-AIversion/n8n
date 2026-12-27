@@ -1,32 +1,26 @@
-import type { Scope } from '@n8n/permissions';
+import type { SerializedCursor } from '@n8n/api-types';
 import type {
-	AnnotationVote,
-	ExecutionStatus,
-	ExecutionSummary,
-	IDataObject,
-	WorkflowExecuteMode,
-} from 'n8n-workflow';
+	AuthenticatedRequest,
+	ExecutionSummaries,
+	ExecutionEntity,
+	IExecutionResponse,
+} from '@n8n/db';
+import type { AnnotationVote, ExecutionStatus, WorkflowExecuteMode } from 'n8n-workflow';
 
-import type { ExecutionEntity } from '@/databases/entities/execution-entity';
-import type { AuthenticatedRequest } from '@/requests';
+import type { ExecutionCursor } from '@/executions/execution-cursor';
 
 export declare namespace ExecutionRequest {
 	namespace QueryParams {
 		type GetMany = {
+			cursor?: SerializedCursor;
 			filter: string; // stringified `FilterFields`
 			limit: string;
-			lastId: string;
-			firstId: string;
 		};
-
-		type GetOne = { unflattedResponse: 'true' | 'false' };
 	}
 
 	namespace BodyParams {
-		type DeleteFilter = {
-			deleteBefore?: Date;
-			filters?: IDataObject;
-			ids?: string[];
+		type StopMany = {
+			filter: ExecutionSummaries.StopExecutionFilterQuery; // stringified `FilterFields`
 		};
 	}
 
@@ -43,67 +37,30 @@ export declare namespace ExecutionRequest {
 
 	type GetMany = AuthenticatedRequest<{}, {}, {}, QueryParams.GetMany> & {
 		rangeQuery: ExecutionSummaries.RangeQuery; // parsed from query params
+		cursor?: ExecutionCursor;
 	};
 
-	type GetOne = AuthenticatedRequest<RouteParams.ExecutionId, {}, {}, QueryParams.GetOne>;
+	type GetOne = AuthenticatedRequest<RouteParams.ExecutionId>;
 
-	type Delete = AuthenticatedRequest<{}, {}, BodyParams.DeleteFilter>;
+	type GetVersions = AuthenticatedRequest<{ workflowId: string }>;
 
-	type Retry = AuthenticatedRequest<RouteParams.ExecutionId, {}, { loadWorkflow: boolean }, {}>;
+	type Retry = AuthenticatedRequest<RouteParams.ExecutionId, {}, { loadWorkflow?: boolean }, {}>;
 
 	type Stop = AuthenticatedRequest<RouteParams.ExecutionId>;
+	type StopMany = AuthenticatedRequest<{}, {}, BodyParams.StopMany>;
 
 	type Update = AuthenticatedRequest<RouteParams.ExecutionId, {}, ExecutionUpdatePayload, {}>;
 }
 
-export namespace ExecutionSummaries {
-	export type Query = RangeQuery | CountQuery;
-
-	export type RangeQuery = { kind: 'range' } & FilterFields &
-		AccessFields &
-		RangeFields &
-		OrderFields;
-
-	export type CountQuery = { kind: 'count' } & FilterFields & AccessFields;
-
-	type FilterFields = Partial<{
-		id: string;
-		finished: boolean;
-		mode: string;
-		retryOf: string;
-		retrySuccessId: string;
-		status: ExecutionStatus[];
-		workflowId: string;
-		waitTill: boolean;
-		metadata: Array<{ key: string; value: string }>;
-		startedAfter: string;
-		startedBefore: string;
-		annotationTags: string[]; // tag IDs
-		vote: AnnotationVote;
-		projectId: string;
-	}>;
-
-	type AccessFields = {
-		accessibleWorkflowIds?: string[];
-	};
-
-	type RangeFields = {
-		range: {
-			limit: number;
-			firstId?: string;
-			lastId?: string;
-		};
-	};
-
-	type OrderFields = {
-		order?: {
-			top?: ExecutionStatus;
-			startedAt?: 'DESC';
-		};
-	};
-
-	export type ExecutionSummaryWithScopes = ExecutionSummary & { scopes: Scope[] };
-}
+/**
+ * The execution a retry started. The execution data fields are absent when the
+ * user may not read the workflow's executions.
+ */
+export type RetriedExecution = Omit<
+	IExecutionResponse,
+	'createdAt' | 'data' | 'workflowData' | 'customData' | 'annotation'
+> &
+	Partial<Pick<IExecutionResponse, 'data' | 'workflowData' | 'customData' | 'annotation'>>;
 
 export type StopResult = {
 	mode: WorkflowExecuteMode;
